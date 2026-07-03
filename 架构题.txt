@@ -1,0 +1,141 @@
+模块一：Context / Performance
+我选第 2 题。
+
+如果一个 session 连续聊了 200 轮，context 快爆了，我不会简单粗暴地截断最早消息，因为这样很容易丢掉任务目标、关键约束和已经做过的决策。更合理的做法是把上下文分成几类管理：短期窗口、长期摘要、结构化状态和可检索记忆。
+
+首先保留最近若干轮原文，因为最近对话通常最影响下一步回复，里面可能有用户刚刚修改的要求、工具返回结果和未完成动作。其次，对更早的历史做 rolling summary，也就是每隔一段对话把旧消息压缩成摘要。摘要不只是自然语言总结，而应该包含任务目标、用户偏好、关键约束、已经完成的步骤、失败尝试、当前待办和重要实体。例如在 coding agent 里，摘要里要记录“修改过哪些文件、测试失败原因、已经尝试过哪些 patch、当前怀疑的问题”。
+
+然后，对于工具调用结果，要区分是否需要长期保留。比如一次 ls 或很长的日志不一定全部塞回上下文，可以只保留关键结果；但错误栈、测试失败断言、用户明确确认过的设计决策，要进入结构化状态。结构化状态可以是 JSON，例如：
+
+{
+  "goal": "修复单元测试失败",
+  "constraints": ["不能改测试文件", "尽量小改动"],
+  "modified_files": ["agent/runtime.py"],
+  "failed_attempts": ["只改 parser 没解决 timeout"],
+  "next_action": "检查 tool call 解析逻辑"
+}
+
+为了确保压缩后的对话仍然流畅，我会做三件事。第一，压缩时保留可追溯信息，比如每条结论来自哪一轮或哪个工具结果，避免摘要幻觉。第二，压缩后让模型先读 summary + recent messages，而不是只读 summary，这样既有全局状态又有局部细节。第三，当用户提到很久以前的信息时，不直接依赖压缩摘要，而是走 retrieval，把相关历史片段召回。
+
+最终流程可以是：当 token 使用量超过阈值时，触发 context compaction；旧消息进入 summarizer；summarizer 输出结构化 session state；原始历史存入向量库或日志库；下一轮 prompt 由 system prompt、session summary、working state、recent turns 和检索到的相关历史组成。这样既降低 token 成本，又不会明显损失对话连续性。
+
+模块二：Memory
+我选第 1 题。
+
+如果用户和聊天 Agent 熟悉半个月后，问了一个以前问过的问题，Agent 不能只靠当前上下文回答，因为当前 context 很可能已经没有那段历史了。这时需要 memory recall 机制。
+
+我会把 memory 分成三层：对话历史 memory、用户画像 memory、任务状态 memory。对话历史 memory 保存用户过去问过什么、当时的回答和相关上下文；用户画像 memory 保存长期稳定偏好，比如常用技术栈、回答风格偏好、项目方向；任务状态 memory 保存某个长期任务的进展，例如某个项目做到哪一步、遇到哪些问题。
+
+当用户问“我之前那个问题是什么来着”或者问一个明显和过去有关的问题时，runtime 先判断是否需要 memory。判断方式可以是规则加模型判断：如果输入里有“之前、上次、我们聊过、那个项目、继续”等词，或者当前问题缺少必要上下文，就触发 recall。
+
+召回时不能只用关键词匹配，因为用户可能换了说法。比较合理的做法是 hybrid search：关键词检索 + 向量检索 + 时间衰减。比如用户问“之前那个 agent 沙盒问题”，关键词能命中“agent、sandbox”，向量检索能命中“Docker/VM/进程隔离”，时间衰减能优先返回最近半个月相关内容。
+
+召回结果不能直接全部塞给模型，而要经过 rerank 和 memory filter。因为 memory 里可能有无关内容，甚至有过时内容。比如用户之前说“不做 CV”，后来又做了医学分割项目，这种信息就需要判断时间和上下文。最终只把最相关的几条 memory 作为参考放入 prompt，并明确告诉模型“这些是可能相关的历史信息”。
+
+一个合理的 memory 召回流程是：
+
+用户输入
+-> 判断是否需要 memory
+-> 生成检索 query
+-> 从历史对话 / 用户偏好 / 项目状态中检索
+-> rerank
+-> 过滤过时或低置信内容
+-> 注入当前上下文
+-> 生成回答
+-> 必要时更新 memory
+
+更新 memory 也要谨慎。不是所有聊天内容都应该存，只有长期有用、用户明确要求记住、或者对后续任务有稳定影响的信息才进入长期 memory。短期任务状态可以保存在 session state，不一定写入长期记忆。这样既能回答用户之前问过的问题，又不会让 Agent 被无关历史污染。
+
+模块三：Task
+我选第 1 题。
+
+长程任务里，大模型容易忘掉最初目标，这是因为它每轮只看到有限上下文，而且容易被最近的工具结果或局部错误牵着走。解决这个问题的核心是不能只依赖模型“记住”，而要让 runtime 显式维护任务状态。
+
+我会把长程任务拆成 goal、plan、current step、constraints、progress、risks 和 done criteria。也就是说，Agent 一开始不能只是接受一句自然语言任务，而要先生成一个任务状态对象。例如：
+
+{
+  "goal": "完成一个最小可用 Coding Agent",
+  "constraints": ["不能用 LangGraph/OpenHands 作为主流程", "核心 runtime 自己实现"],
+  "plan": [
+    "实现消息循环",
+    "实现 tool registry",
+    "实现 tool call parser",
+    "实现工具执行和 observation",
+    "实现终止条件和日志"
+  ],
+  "current_step": "实现 tool call parser",
+  "done_criteria": ["能完成至少一个读文件-改文件-跑测试任务"]
+}
+
+每一轮执行前，runtime 都把这个任务状态放进上下文，让模型知道当前目标和当前步骤。每一轮执行后，runtime 根据模型输出和工具结果更新状态。这样模型即使忘了，下一轮也会被状态重新拉回来。
+
+常见方案有几种。
+
+第一种是 plan-and-execute。先让模型制定计划，再逐步执行。优点是方向清晰，适合长任务；缺点是计划一开始可能不准，需要动态调整。
+
+第二种是 checklist / todo 状态。把任务拆成可勾选项，每完成一步就更新。优点是简单可靠；缺点是对开放性任务不够灵活。
+
+第三种是 periodic reflection。每隔几轮让模型回顾“当前目标是什么、已经完成什么、下一步应该做什么”。优点是能纠偏；缺点是会增加 token 和延迟。
+
+第四种是 critic / supervisor。主 Agent 执行任务，另一个 critic 检查它是否偏离目标。优点是适合复杂任务和代码任务；缺点是成本更高，系统也更复杂。
+
+我的设计会组合这些方法：一开始用 plan-and-execute 建立大方向；执行过程中用 task state 和 todo list 控制进度；每 N 轮做一次 reflection；如果出现连续失败或偏离目标，再触发 critic。这样比完全依赖 prompt 更稳定。
+
+模块四：Tool / Session Runtime
+我选第 2 题。
+
+如果 session state 是 busy，说明当前 Agent 正在执行任务，可能正在等待模型输出，也可能正在等待异步工具返回。这时用户又发来新消息，或者异步工具完成事件到达，runtime 不能简单丢弃，也不能直接并发修改同一个 session state，否则会造成状态竞争。
+
+我会把 session 设计成事件驱动模型。所有输入都变成 event，例如：
+
+UserMessageEvent
+ToolCompletedEvent
+ToolFailedEvent
+CancelEvent
+TimeoutEvent
+
+session 本身有状态机，例如 idle、running、waiting_tool、paused、completed、failed。busy 时新事件不会直接打断当前执行，而是进入 event queue。runtime 每次只处理一个事件，处理完再从队列取下一个，这样可以避免并发写状态。
+
+对于用户新消息，要区分类型。如果用户只是补充信息，例如“刚才那个要求改一下”，可以把它加入 pending_user_messages，等当前 tool call 返回后，在下一轮模型调用前合并进去。如果用户明确说“停止”“取消”“别做了”，这应该是高优先级事件，要取消当前任务或中断工具执行。如果用户问一个完全无关的新任务，通常应该提示当前任务正在运行，或者开一个新的 session，而不是混在同一个状态里。
+
+对于异步工具完成事件，也不能直接把结果塞给模型。它应该先检查 tool_call_id 是否匹配当前等待的工具，防止旧事件污染新任务。如果匹配，就把 observation 写入 session state，然后推进下一轮 Agent loop。如果不匹配，说明可能是过期结果，需要丢弃或记录为 stale event。
+
+一个合理的处理流程是：
+
+session busy
+-> 新事件进入队列
+-> 判断事件优先级
+-> cancel / interrupt 类事件优先处理
+-> 普通用户消息暂存
+-> 工具完成后校验 tool_call_id
+-> 合并 pending messages 和 tool observation
+-> 推进下一轮 agent step
+
+这个设计的关键是：session state 只能由 runtime 单线程或加锁更新；工具执行可以异步，但状态推进必须串行化。否则容易出现模型基于旧状态继续行动、工具结果覆盖新状态、用户取消后任务仍继续执行等问题。
+
+模块五：Agent Runtime 架构对比
+我选第 2 题。
+
+OpenHands 的状态机设计优点是把 Agent 执行过程显式化了。Agent 不是一个简单的 while loop，而是由状态、事件和动作组成。比如用户消息、模型动作、工具执行结果、错误、完成信号都可以抽象为事件；Agent 当前是否在思考、是否在执行工具、是否等待用户确认，也可以用状态表示。这样做的好处是可观测、可恢复、可调试，也方便实现多轮任务。
+
+它的第一个优点是流程清晰。相比把所有逻辑写在一个大循环里，状态机能明确区分“模型正在生成”“工具正在运行”“等待用户确认”“任务结束”等状态。第二个优点是更适合异步工具。比如代码执行、浏览器操作、文件修改都可能耗时较长，状态机可以在等待工具时挂起，工具完成后再由事件驱动恢复。第三个优点是方便记录 trajectory，因为每次状态变化、action 和 observation 都能被记录下来，后续可以用于 debug、评测或训练数据构造。
+
+但它的缺点是实现复杂度高。如果状态设计不够好，很容易出现状态爆炸：idle、running、waiting_tool、waiting_user、error、cancelled、paused、resuming 等状态越来越多，转移逻辑很难维护。另外，如果业务逻辑散落在很多状态转移里，调试时也会比较痛苦。
+
+更优雅的实现方式，我认为是“事件驱动 + reducer + 明确的 agent step”。也就是不要让每个状态里都写很多业务逻辑，而是把状态更新收敛到一个 reducer 里：
+
+new_state = reducer(old_state, event)
+
+Agent 真正执行下一步时，再由 scheduler 判断当前 state 是否可以推进。如果可以，就调用模型或工具；如果不可以，就等待新事件。这样状态变化是可追踪的，副作用也比较集中。
+
+整体架构可以是：
+
+Event Queue
+-> Reducer 更新 Session State
+-> Scheduler 判断是否推进
+-> Agent Step 调用 LLM
+-> Tool Runtime 执行工具
+-> Tool Result 变成新 Event
+-> 再进入 Event Queue
+
+这样比一个巨大 while loop 更稳定，也比到处散落状态转移更容易维护。对于工程实现来说，最重要的是把 state、event、action、observation 分清楚：state 是当前会话状态，event 是外部或工具产生的输入，action 是 Agent 决定要做的事，observation 是工具执行后的反馈。只要这几个边界清楚，Agent Runtime 就比较容易扩展。
